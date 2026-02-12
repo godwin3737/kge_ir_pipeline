@@ -1,0 +1,7 @@
+pykeen==1.11.1
+faiss-cpu
+torch>=1.10
+scikit-learn
+pandas
+numpy
+tqdm

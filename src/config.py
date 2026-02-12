@@ -1,0 +1,21 @@
+# Configuration for dataset, training parameters, and paths
+
+DATASET_NAME = 'FB15k237'  # or 'CoDExMedium'
+MODELS = ['TransE', 'ComplEx', 'RotatE']    
+
+# Training hyperparameters
+EMBEDDING_DIM = 100
+NUM_EPOCHS = 10
+LEARNING_RATE = 1e-3
+RANDOM_SEED = 42
+
+# Directory paths
+RAW_PATH = 'data/raw/'               # Local dataset folder
+PROCESSED_PATH = 'data/processed/'
+EMBEDDING_PATH = 'data/embeddings/'
+FAISS_PATH = 'models/faiss_index/'
+RESULTS_PATH = 'results/'
+
+USE_LOCAL_DATA = True
+
+TOP_K = 10
