@@ -18,7 +18,7 @@ def load_trained_model(model_path: Path):
     Many PyKEEN runs store the trained model with torch/pickle internals.
     torch.load properly handles persistent IDs.
     """
-    return torch.load(model_path, map_location="cpu")
+    return torch.load(model_path, map_location="cpu", weights_only=False)
 
 
 def export_one_run(run_dir: Path, out_root: Path) -> bool:
