@@ -1,6 +1,6 @@
 # Configuration for dataset, training parameters, and paths
 
-DATASET_NAME = 'FB15k237'  # or 'CoDExMedium'
+DATASET_NAME =  'CoDExMedium' # or 'FB15k237' 
 MODELS = ['TransE', 'ComplEx', 'RotatE']    
 
 # Training hyperparameters
