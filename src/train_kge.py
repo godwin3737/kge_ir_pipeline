@@ -45,7 +45,7 @@ def train_all_models():
                 training_kwargs=dict(num_epochs=NUM_EPOCHS),
                 model_kwargs=dict(embedding_dim=EMBEDDING_DIM),
             )
-            metrics = result.get_metric_results()
+            metrics = result.metric_results
             logging.info(f"Evaluation Metrics:\n{metrics}")
             result.save_to_directory(os.path.join(run_dir, 'model'))
 
