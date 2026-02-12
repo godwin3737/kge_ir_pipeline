@@ -34,7 +34,6 @@ Thumbs.db
 # Project-generated artifacts
 data/
 models/
-results/
 
 # Logs
 *.log
