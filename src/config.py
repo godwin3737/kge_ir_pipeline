@@ -16,6 +16,6 @@ EMBEDDING_PATH = 'data/embeddings/'
 FAISS_PATH = 'models/faiss_index/'
 RESULTS_PATH = 'results/'
 
-USE_LOCAL_DATA = True
+USE_LOCAL_DATA = False
 
 TOP_K = 10
