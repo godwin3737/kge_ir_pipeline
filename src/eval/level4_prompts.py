@@ -1,15 +1,19 @@
-REWRITE_SYSTEM = (
-    "You rewrite short retrieval queries. "
-    "Return ONLY the rewritten query text. No explanation, no bullets."
-)
-
-REWRITE_TEMPLATE_BASE = """Rewrite this query to improve entity retrieval accuracy.
-Query: {query}
-Rewritten query:"""
-
-REWRITE_TEMPLATE_WITH_NEIGHBORS = """Rewrite this query to improve entity retrieval accuracy.
-You may use the provided related entities as expansion hints, but do not hallucinate entities not in the list.
+ENTITY_EXTRACT_PROMPT = """Extract the entity identifier from the query.
+Rules:
+- Return ONLY one token (the entity id).
+- If multiple candidates exist, return the most likely entity id.
+- If none found, return NONE.
 
 Query: {query}
-Related entities: {neighbors}
+Entity:"""
+
+REWRITE_WITH_NEIGHBORS_PROMPT = """Rewrite the query to improve entity retrieval accuracy.
+Rules:
+- Preserve the identified entity id token exactly as given.
+- You may add terms from the neighbor list to improve retrieval.
+- Return ONLY the rewritten query.
+
+Original query: {query}
+Identified entity: {entity}
+Neighbors: {neighbors}
 Rewritten query:"""
