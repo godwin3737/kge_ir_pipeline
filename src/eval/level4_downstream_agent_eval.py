@@ -1,4 +1,5 @@
 import csv
+import argparse
 import gzip
 import json
 import logging
@@ -23,6 +24,31 @@ from src.eval.llm_client import HFLocalRewriter
 from src.eval.level4_agent_tools import AgentContext, build_tools
 
 
+# -------------------------
+# CLI
+# -------------------------
+def parse_args():
+    p = argparse.ArgumentParser(description="Level 4 Agent Evaluation (choose dataset)")
+    p.add_argument(
+        "--dataset",
+        type=str,
+        default="both",
+        choices=["fb15k237", "codexmedium", "both"],
+        help="Which dataset to run. 'both' runs FB15k237 + CoDExMedium.",
+    )
+    return p.parse_args()
+
+
+def get_datasets_to_run(dataset_arg: str):
+    all_sets = [("fb15k237", "FB15k237"), ("codexmedium", "CoDExMedium")]
+    if dataset_arg == "both":
+        return all_sets
+    return [d for d in all_sets if d[0] == dataset_arg]
+
+
+# -------------------------
+# Run context
+# -------------------------
 RUN_TS = datetime.now().strftime("%Y%m%d_%H%M%S")
 PROJECT_ROOT = Path(".").resolve()
 OUT_DIR = (PROJECT_ROOT / LEVEL3_OUT_PATH / f"level4_agent_{RUN_TS}").resolve()
@@ -77,12 +103,15 @@ class SimpleBM25:
             scores[i] = s
         return scores
 
+
 def tokenize(text: str) -> List[str]:
     return re.findall(r"[A-Za-z0-9_/\-]+", text.lower())
+
 
 def rank_entities_bm25(bm25: SimpleBM25, query: str, topn: int) -> List[int]:
     scores = bm25.get_scores(tokenize(query))
     return [int(i) for i in np.argsort(-scores)[:topn]]
+
 
 def ndcg_at_10(ranked: List[int], truth: int) -> float:
     try:
@@ -92,6 +121,7 @@ def ndcg_at_10(ranked: List[int], truth: int) -> float:
     if idx >= 10:
         return 0.0
     return 1.0 / math.log2(idx + 2)
+
 
 def compute_metrics(runs: List[List[int]], truths: List[int]) -> Dict[str, float]:
     n = len(truths)
@@ -109,6 +139,7 @@ def compute_metrics(runs: List[List[int]], truths: List[int]) -> Dict[str, float
         nd += ndcg_at_10(r, t)
     return {"MRR": rr / n, "Hits@1": hits1, "Hits@3": hits3, "Hits@10": hits10, "NDCG@10": nd / n}
 
+
 def read_tsv_gz(path: Path) -> List[List[str]]:
     rows = []
     with gzip.open(path, "rt", encoding="utf-8") as f:
@@ -116,6 +147,7 @@ def read_tsv_gz(path: Path) -> List[List[str]]:
         for r in reader:
             rows.append(r)
     return rows
+
 
 def load_mapping(tt_dir: Path) -> Tuple[Dict[int, str], Dict[int, str]]:
     ent_rows = read_tsv_gz(tt_dir / "entity_to_id.tsv.gz")
@@ -129,13 +161,15 @@ def load_mapping(tt_dir: Path) -> Tuple[Dict[int, str], Dict[int, str]]:
             if row[0].strip().lower() == "id":
                 continue
             try:
-                i = int(row[0]); label = row[1]
+                i = int(row[0])
+                label = row[1]
                 id_to_label[i] = label
             except ValueError:
                 continue
         return id_to_label
 
     return parse(ent_rows), parse(rel_rows)
+
 
 def load_numeric_triples(tt_dir: Path) -> List[Tuple[int, int, int]]:
     rows = read_tsv_gz(tt_dir / "numeric_triples.tsv.gz")
@@ -149,11 +183,13 @@ def load_numeric_triples(tt_dir: Path) -> List[Tuple[int, int, int]]:
             continue
     return triples
 
+
 def normalize_rows(E: np.ndarray) -> np.ndarray:
     X = E.astype(np.float32, copy=True)
     norms = np.linalg.norm(X, axis=1, keepdims=True)
     norms[norms == 0] = 1.0
     return X / norms
+
 
 def discover_runs(exports_dir: Path):
     runs = {}
@@ -187,14 +223,160 @@ def cache_get(cache_file: Path, key: str) -> str | None:
                 return obj.get("value")
     return None
 
+
 def cache_put(cache_file: Path, key: str, value: str) -> None:
     with cache_file.open("a", encoding="utf-8") as f:
         f.write(json.dumps({"key": key, "value": value}, ensure_ascii=False) + "\n")
 
 
+# -------------------------
+# Dataset eval function (so dataset is a parameter)
+# -------------------------
+def eval_one_dataset(
+    ds_key: str,
+    ds_pretty: str,
+    runs: dict,
+    llm: HFLocalRewriter,
+    summary_rows: list,
+    per_query_rows: list,
+    actions_rows: list,
+):
+    logger.info(f"--- Dataset: {ds_pretty} ---")
+
+    model_map = {"TransE": "transe", "ComplEx": "complex", "RotatE": "rotate"}
+
+    base_run = runs[ds_key]["rotate"]
+    tt_dir = base_run / "training_triples"
+    id_to_ent, id_to_rel = load_mapping(tt_dir)
+    ent_to_id = {v: k for k, v in id_to_ent.items()}
+    triples = load_numeric_triples(tt_dir)
+    num_entities = len(id_to_ent)
+
+    docs = [f"Entity: {id_to_ent[i]}" for i in range(num_entities)]
+    bm25 = SimpleBM25([tokenize(d) for d in docs])
+
+    rng = random.Random(RANDOM_SEED)
+    idxs = list(range(len(triples)))
+    rng.shuffle(idxs)
+    n_q = min(LEVEL4_NUM_QUERIES, len(triples))
+    test_triples = [triples[i] for i in idxs[:n_q]]
+
+    qids, truths, base_queries = [], [], []
+    for qi, (h, r, t) in enumerate(test_triples):
+        qid = f"{ds_pretty}_{qi}"
+        qids.append(qid)
+        truths.append(t)
+        base_queries.append(f"{id_to_ent[h]} {id_to_rel[r].replace('_', ' ')}")
+
+    # S0 baseline (Level 3 comparable)
+    runs_s0 = [rank_entities_bm25(bm25, q, LEVEL4_RETRIEVAL_TOPN) for q in base_queries]
+    mets = compute_metrics(runs_s0, truths)
+    summary_rows.append([
+        ds_pretty,
+        "S0_BM25",
+        "none",
+        n_q,
+        mets["MRR"],
+        mets["Hits@1"],
+        mets["Hits@3"],
+        mets["Hits@10"],
+        mets["NDCG@10"],
+    ])
+
+    # Agent variants per KGE model
+    for pretty in MODELS:
+        mk = model_map[pretty]
+        E = np.load(runs[ds_key][mk] / "entity_embeddings.npy")
+        Xnorm = normalize_rows(E)
+
+        ctx = AgentContext(
+            llm=llm,
+            id_to_ent=id_to_ent,
+            ent_to_id=ent_to_id,
+            Xnorm=Xnorm,
+            topk=LEVEL4_EXPANSION_TOPK,
+        )
+        extract_entity_id, ground_entity, get_neighbors, rewrite_query = build_tools(ctx)
+
+        # caches (dataset param now affects which files are created)
+        c_ent = CACHE_DIR / f"{ds_pretty}_{pretty}_entity.jsonl"
+        c_gid = CACHE_DIR / f"{ds_pretty}_{pretty}_ground.jsonl"
+        c_nbr = CACHE_DIR / f"{ds_pretty}_{pretty}_nbr.jsonl"
+        c_rw  = CACHE_DIR / f"{ds_pretty}_{pretty}_rewrite.jsonl"
+
+        ranks = []
+
+        for qid, base_q, truth in zip(qids, base_queries, truths):
+            # 1) entity extraction (LLM tool)
+            ent = cache_get(c_ent, qid)
+            if ent is None:
+                ent = extract_entity_id.invoke({"query": base_q}).strip()
+                cache_put(c_ent, qid, ent)
+
+            # 2) grounding (deterministic tool)
+            gid = cache_get(c_gid, qid)
+            if gid is None:
+                gid = ground_entity.invoke({"entity_token": ent}).strip()
+                cache_put(c_gid, qid, gid)
+
+            used_kg = (gid != "NONE")
+
+            # 3) neighbors (tool)
+            nbrs = cache_get(c_nbr, qid)
+            if nbrs is None:
+                nbrs = get_neighbors.invoke({"entity_id": gid}).strip() if used_kg else ""
+                cache_put(c_nbr, qid, nbrs)
+
+            # 4) rewrite (LLM tool) – only if KG available; else fallback to base query
+            rw = cache_get(c_rw, qid)
+            if rw is None:
+                if used_kg and nbrs:
+                    rw = rewrite_query.invoke({"query": base_q, "entity_token": ent, "neighbors": nbrs}).strip()
+                else:
+                    rw = base_q
+                cache_put(c_rw, qid, rw)
+
+            ranked = rank_entities_bm25(bm25, rw, LEVEL4_RETRIEVAL_TOPN)
+            ranks.append(ranked)
+
+            # actions log for thesis audit trail
+            actions_rows.append([ds_pretty, qid, pretty, base_q, ent, gid, used_kg, nbrs, rw])
+
+            # per-query metrics
+            try:
+                pos = ranked.index(truth) + 1
+                rr = 1.0 / pos
+            except ValueError:
+                pos = ""
+                rr = 0.0
+            per_query_rows.append([
+                ds_pretty, qid, "S4_AGENT_KGE_LLM", pretty, base_q, rw, truth, pos, rr,
+                int(pos != "" and int(pos) <= 1),
+                int(pos != "" and int(pos) <= 3),
+                int(pos != "" and int(pos) <= 10),
+                ndcg_at_10(ranked, truth)
+            ])
+
+        mets = compute_metrics(ranks, truths)
+        summary_rows.append([
+            ds_pretty,
+            "S4_AGENT_KGE_LLM",
+            pretty,
+            n_q,
+            mets["MRR"],
+            mets["Hits@1"],
+            mets["Hits@3"],
+            mets["Hits@10"],
+            mets["NDCG@10"],
+        ])
+
+
 def main():
+    args = parse_args()
+
     logger.info("===== Level 4 Agent Evaluation START =====")
     logger.info(f"Run: {RUN_TS}")
+    logger.info(f"Dataset arg: {args.dataset}")
     logger.info(f"Output dir: {OUT_DIR}")
     logger.info(f"Cache dir : {CACHE_DIR}")
 
@@ -207,148 +389,30 @@ def main():
 
     exports_dir = (PROJECT_ROOT / EXPORTS_PATH).resolve()
     runs = discover_runs(exports_dir)
-    model_map = {"TransE": "transe", "ComplEx": "complex", "RotatE": "rotate"}
 
     summary_rows = []
     per_query_rows = []
     actions_rows = []
 
-    for ds_key, ds_pretty in [("fb15k237", "FB15k237"), ("codexmedium", "CoDExMedium")]:
-        logger.info(f"--- Dataset: {ds_pretty} ---")
+    datasets_to_run = get_datasets_to_run(args.dataset)
+    logger.info(f"Datasets to run: {datasets_to_run}")
 
-        base_run = runs[ds_key]["rotate"]
-        tt_dir = base_run / "training_triples"
-        id_to_ent, id_to_rel = load_mapping(tt_dir)
-        ent_to_id = {v: k for k, v in id_to_ent.items()}
-        triples = load_numeric_triples(tt_dir)
-        num_entities = len(id_to_ent)
-
-        docs = [f"Entity: {id_to_ent[i]}" for i in range(num_entities)]
-        bm25 = SimpleBM25([tokenize(d) for d in docs])
-
-        rng = random.Random(RANDOM_SEED)
-        idxs = list(range(len(triples)))
-        rng.shuffle(idxs)
-        n_q = min(LEVEL4_NUM_QUERIES, len(triples))
-        test_triples = [triples[i] for i in idxs[:n_q]]
-
-        qids, heads, truths, base_queries = [], [], [], []
-        for qi, (h, r, t) in enumerate(test_triples):
-            qid = f"{ds_pretty}_{qi}"
-            qids.append(qid)
-            heads.append(h)
-            truths.append(t)
-            base_queries.append(f"{id_to_ent[h]} {id_to_rel[r].replace('_', ' ')}")
-
-        # S0 baseline (Level 3 comparable)
-        runs_s0 = [rank_entities_bm25(bm25, q, LEVEL4_RETRIEVAL_TOPN) for q in base_queries]
-        mets = compute_metrics(runs_s0, truths)
-        summary_rows.append([
-            ds_pretty,
-            "S0_BM25",
-            "none",
-            n_q,
-            mets["MRR"],
-            mets["Hits@1"],
-            mets["Hits@3"],
-            mets["Hits@10"],
-            mets["NDCG@10"],
-        ])
-
-
-        # Agent variants per KGE model
-        for pretty in MODELS:
-            mk = model_map[pretty]
-            E = np.load(runs[ds_key][mk] / "entity_embeddings.npy")
-            Xnorm = normalize_rows(E)
-
-            ctx = AgentContext(
-                llm=llm,
-                id_to_ent=id_to_ent,
-                ent_to_id=ent_to_id,
-                Xnorm=Xnorm,
-                topk=LEVEL4_EXPANSION_TOPK,
-            )
-            extract_entity_id, ground_entity, get_neighbors, rewrite_query = build_tools(ctx)
-
-            # caches
-            c_ent = CACHE_DIR / f"{ds_pretty}_{pretty}_entity.jsonl"
-            c_gid = CACHE_DIR / f"{ds_pretty}_{pretty}_ground.jsonl"
-            c_nbr = CACHE_DIR / f"{ds_pretty}_{pretty}_nbr.jsonl"
-            c_rw  = CACHE_DIR / f"{ds_pretty}_{pretty}_rewrite.jsonl"
-
-            final_queries = []
-            ranks = []
-
-            for qid, base_q, truth in zip(qids, base_queries, truths):
-                # 1) entity extraction (LLM tool)
-                ent = cache_get(c_ent, qid)
-                if ent is None:
-                    ent = extract_entity_id.invoke({"query": base_q}).strip()
-                    cache_put(c_ent, qid, ent)
-
-                # 2) grounding (deterministic tool)
-                gid = cache_get(c_gid, qid)
-                if gid is None:
-                    gid = ground_entity.invoke({"entity_token": ent}).strip()
-                    cache_put(c_gid, qid, gid)
-
-                used_kg = (gid != "NONE")
-
-                # 3) neighbors (tool)
-                nbrs = cache_get(c_nbr, qid)
-                if nbrs is None:
-                    nbrs = get_neighbors.invoke({"entity_id": gid}).strip() if used_kg else ""
-                    cache_put(c_nbr, qid, nbrs)
-
-                # 4) rewrite (LLM tool) – only if KG available; else fallback to base query
-                rw = cache_get(c_rw, qid)
-                if rw is None:
-                    if used_kg and nbrs:
-                        rw = rewrite_query.invoke({"query": base_q, "entity_token": ent, "neighbors": nbrs}).strip()
-                    else:
-                        rw = base_q
-                    cache_put(c_rw, qid, rw)
-
-                final_queries.append(rw)
-
-                ranked = rank_entities_bm25(bm25, rw, LEVEL4_RETRIEVAL_TOPN)
-                ranks.append(ranked)
-
-                # actions log for thesis audit trail
-                actions_rows.append([ds_pretty, qid, pretty, base_q, ent, gid, used_kg, nbrs, rw])
-
-                # per-query metrics
-                try:
-                    pos = ranked.index(truth) + 1
-                    rr = 1.0 / pos
-                except ValueError:
-                    pos = ""
-                    rr = 0.0
-                per_query_rows.append([ds_pretty, qid, f"S4_AGENT_KGE_LLM", pretty, base_q, rw, truth, pos, rr,
-                                       int(pos != "" and int(pos) <= 1),
-                                       int(pos != "" and int(pos) <= 3),
-                                       int(pos != "" and int(pos) <= 10),
-                                       ndcg_at_10(ranked, truth)])
-
-            mets = compute_metrics(ranks, truths)
-            summary_rows.append([
-                ds_pretty,
-                "S4_AGENT_KGE_LLM",
-                pretty,
-                n_q,
-                mets["MRR"],
-                mets["Hits@1"],
-                mets["Hits@3"],
-                mets["Hits@10"],
-                mets["NDCG@10"],
-            ])
-
+    for ds_key, ds_pretty in datasets_to_run:
+        eval_one_dataset(ds_key, ds_pretty, runs, llm, summary_rows, per_query_rows, actions_rows)
 
     # write outputs
-    summary_df = pd.DataFrame(summary_rows, columns=["Dataset", "System", "KGE_Model", "NumQueries", "MRR", "Hits@1", "Hits@3", "Hits@10", "NDCG@10"])
-    perq_df = pd.DataFrame(per_query_rows, columns=["Dataset","QID","System","KGE_Model","BaseQuery","FinalQuery","Truth_Tail_ID","Rank","RR","Hit@1","Hit@3","Hit@10","NDCG@10"])
-    actions_df = pd.DataFrame(actions_rows, columns=["Dataset","QID","KGE_Model","BaseQuery","ExtractedEntity","GroundedEntityID","UsedKG","Neighbors","FinalQuery"])
+    summary_df = pd.DataFrame(
+        summary_rows,
+        columns=["Dataset", "System", "KGE_Model", "NumQueries", "MRR", "Hits@1", "Hits@3", "Hits@10", "NDCG@10"]
+    )
+    perq_df = pd.DataFrame(
+        per_query_rows,
+        columns=["Dataset","QID","System","KGE_Model","BaseQuery","FinalQuery","Truth_Tail_ID","Rank","RR","Hit@1","Hit@3","Hit@10","NDCG@10"]
+    )
+    actions_df = pd.DataFrame(
+        actions_rows,
+        columns=["Dataset","QID","KGE_Model","BaseQuery","ExtractedEntity","GroundedEntityID","UsedKG","Neighbors","FinalQuery"]
+    )
 
     p1 = OUT_DIR / f"Level4_Agent_Summary_{RUN_TS}.csv"
     p2 = OUT_DIR / f"Level4_Agent_PerQuery_{RUN_TS}.csv"
