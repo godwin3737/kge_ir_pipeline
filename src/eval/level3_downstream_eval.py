@@ -98,39 +98,35 @@ def read_tsv_gz(path: Path) -> List[List[str]]:
 
 
 def load_mapping(tt_dir: Path) -> Tuple[Dict[int, str], Dict[int, str]]:
-    """
-    Robust: skips header lines if present.
-    Expected files:
-      entity_to_id.tsv.gz: label \t id
-      relation_to_id.tsv.gz: label \t id
-    """
     ent_rows = read_tsv_gz(tt_dir / "entity_to_id.tsv.gz")
     rel_rows = read_tsv_gz(tt_dir / "relation_to_id.tsv.gz")
 
     def parse(rows):
-        out = {}
+        id_to_label = {}
         for row in rows:
             if len(row) < 2:
                 continue
-            # skip header-like rows
-            a = row[0].strip().lower()
-            b = row[1].strip().lower()
-            if a in ("label", "entity", "relation") or b in ("id", "index"):
+
+            # Skip header
+            if row[0].strip().lower() == "id":
                 continue
+
             try:
-                out[row[0]] = int(row[1])
+                entity_id = int(row[0])
+                label = row[1]
+                id_to_label[entity_id] = label
             except ValueError:
                 continue
-        return out
 
-    ent = parse(ent_rows)
-    rel = parse(rel_rows)
+        return id_to_label
 
-    id_to_ent = {i: s for s, i in ent.items()}
-    id_to_rel = {i: s for s, i in rel.items()}
+    id_to_ent = parse(ent_rows)
+    id_to_rel = parse(rel_rows)
 
-    logger.info(f"Loaded mappings from {tt_dir} | entities={len(id_to_ent)} relations={len(id_to_rel)}")
+    logger.info(f"Loaded mappings | entities={len(id_to_ent)} relations={len(id_to_rel)}")
+
     return id_to_ent, id_to_rel
+
 
 
 def load_numeric_triples(tt_dir: Path) -> List[Tuple[int, int, int]]:
