@@ -31,7 +31,7 @@ from src.eval.level4_prompts import (
     REWRITE_TEMPLATE_BASE,
     REWRITE_TEMPLATE_WITH_NEIGHBORS,
 )
-from src.eval.llm_client import HFLocalLLM
+from src.eval.llm_client import HFLocalRewriter
 
 
 # -------------------------
@@ -222,7 +222,7 @@ def discover_runs(exports_dir: Path):
     return runs
 
 
-def rewrite_cached(llm: HFLocalLLM, cache_file: Path, key: str, prompt: str) -> str:
+def rewrite_cached(llm: HFLocalRewriter, cache_file: Path, key: str, prompt: str) -> str:
     if cache_file.exists():
         with cache_file.open("r", encoding="utf-8") as f:
             for line in f:
@@ -230,7 +230,7 @@ def rewrite_cached(llm: HFLocalLLM, cache_file: Path, key: str, prompt: str) -> 
                 if obj.get("key") == key:
                     return obj.get("rewrite", "").strip()
 
-    rewrite = llm.invoke(prompt).strip()
+    rewrite = llm.rewrite(prompt).strip()
     with cache_file.open("a", encoding="utf-8") as f:
         f.write(json.dumps({"key": key, "rewrite": rewrite}, ensure_ascii=False) + "\n")
     return rewrite
@@ -242,12 +242,13 @@ def main():
     logger.info(f"Output dir: {OUT_DIR}")
     logger.info(f"Cache dir : {CACHE_DIR}")
 
-    llm = HFLocalLLM(
+    llm = HFLocalRewriter(
         model_name=LEVEL4_MODEL_NAME,
         max_new_tokens=LEVEL4_MAX_NEW_TOKENS,
         temperature=LEVEL4_TEMPERATURE,
         top_p=LEVEL4_TOP_P,
     )
+
 
     exports_dir = (PROJECT_ROOT / EXPORTS_PATH).resolve()
     runs = discover_runs(exports_dir)
