@@ -243,7 +243,18 @@ def main():
         # S0 baseline (Level 3 comparable)
         runs_s0 = [rank_entities_bm25(bm25, q, LEVEL4_RETRIEVAL_TOPN) for q in base_queries]
         mets = compute_metrics(runs_s0, truths)
-        summary_rows.append([ds_pretty, "S0_BM25", "none", n_q, **mets])
+        summary_rows.append([
+            ds_pretty,
+            "S0_BM25",
+            "none",
+            n_q,
+            mets["MRR"],
+            mets["Hits@1"],
+            mets["Hits@3"],
+            mets["Hits@10"],
+            mets["NDCG@10"],
+        ])
+
 
         # Agent variants per KGE model
         for pretty in MODELS:
@@ -321,7 +332,18 @@ def main():
                                        ndcg_at_10(ranked, truth)])
 
             mets = compute_metrics(ranks, truths)
-            summary_rows.append([ds_pretty, "S4_AGENT_KGE_LLM", pretty, n_q, **mets])
+            summary_rows.append([
+                ds_pretty,
+                "S4_AGENT_KGE_LLM",
+                pretty,
+                n_q,
+                mets["MRR"],
+                mets["Hits@1"],
+                mets["Hits@3"],
+                mets["Hits@10"],
+                mets["NDCG@10"],
+            ])
+
 
     # write outputs
     summary_df = pd.DataFrame(summary_rows, columns=["Dataset", "System", "KGE_Model", "NumQueries", "MRR", "Hits@1", "Hits@3", "Hits@10", "NDCG@10"])
