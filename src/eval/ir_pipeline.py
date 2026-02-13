@@ -9,7 +9,8 @@ from typing import Dict, List, Tuple
 import numpy as np
 import pandas as pd
 
-import config  # reuse your existing config.py
+from src.config import EXPORTS_PATH, LEVEL3_OUT_PATH, MODELS, RANDOM_SEED
+  # reuse your existing config.py
 
 
 # -------------------------
@@ -178,8 +179,8 @@ def discover_runs(exports_dir: Path):
 
 def main():
     project_root = Path(".").resolve()
-    exports_dir = (project_root / config.EXPORTS_PATH).resolve()
-    out_dir = (project_root / config.LEVEL3_OUT_PATH).resolve()
+    exports_dir = (project_root / EXPORTS_PATH).resolve()
+    out_dir = (project_root / LEVEL3_OUT_PATH).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
     runs = discover_runs(exports_dir)
