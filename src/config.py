@@ -28,3 +28,16 @@ LEVEL3_OUT_PATH = 'results/ir_results/'  # output CSVs here
 LEVEL3_NUM_QUERIES = 500                  # increase to 1000/2000 if time permits
 LEVEL3_EXPANSION_TOPK = 5                 # number of nearest-neighbor entities to append
 LEVEL3_RETRIEVAL_TOPN = 100               # evaluate rank within top-N results
+
+
+# ---- Level 4 (LLM Agent) ----
+LEVEL4_NUM_QUERIES = 500
+LEVEL4_EXPANSION_TOPK = 5
+LEVEL4_RETRIEVAL_TOPN = 100
+
+LEVEL4_MODEL_NAME = "microsoft/Phi-3-mini-4k-instruct"
+LEVEL4_MAX_NEW_TOKENS = 64
+LEVEL4_TEMPERATURE = 0.0
+LEVEL4_TOP_P = 1.0
+
+LEVEL4_CACHE_DIR = "results/ir_results/level4_cache/"
