@@ -22,26 +22,19 @@ from src.config import (
 
 from src.eval.llm_client import HFLocalRewriter
 from src.eval.level4_agent_tools import AgentContext, build_tools
-from src.eval.level4_prompts import ENTITY_EXTRACT_PROMPT, REWRITE_WITH_NEIGHBORS_PROMPT
 
 
 # -------------------------
 # CLI
 # -------------------------
 def parse_args():
-    p = argparse.ArgumentParser(description="Level 4 Agent Evaluation (choose dataset)")
+    p = argparse.ArgumentParser(description="Level 4 Agent Evaluation (Embedding Similarity Retrieval)")
     p.add_argument(
         "--dataset",
         type=str,
         default="both",
         choices=["fb15k237", "codexmedium", "both"],
         help="Which dataset to run. 'both' runs FB15k237 + CoDExMedium.",
-    )
-    p.add_argument(
-        "--batch_size",
-        type=int,
-        default=8,
-        help="Batch size for HF pipeline generation (entity extraction + rewrite).",
     )
     return p.parse_args()
 
@@ -74,52 +67,8 @@ CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 
 # -------------------------
-# BM25 + utils (same as Level 3)
+# Metrics (same definitions as Level 3)
 # -------------------------
-class SimpleBM25:
-    def __init__(self, corpus_tokens: List[List[str]], k1: float = 1.5, b: float = 0.75):
-        self.N = len(corpus_tokens)
-        self.k1 = k1
-        self.b = b
-        self.avgdl = sum(len(doc) for doc in corpus_tokens) / max(1, self.N)
-        df = {}
-        for doc in corpus_tokens:
-            for t in set(doc):
-                df[t] = df.get(t, 0) + 1
-        self.idf = {t: math.log(1 + (self.N - f + 0.5) / (f + 0.5)) for t, f in df.items()}
-        self.tfs, self.dlens = [], []
-        for doc in corpus_tokens:
-            tf = {}
-            for t in doc:
-                tf[t] = tf.get(t, 0) + 1
-            self.tfs.append(tf)
-            self.dlens.append(len(doc))
-
-    def get_scores(self, query_tokens: List[str]) -> np.ndarray:
-        scores = np.zeros(self.N, dtype=np.float32)
-        for i, tf in enumerate(self.tfs):
-            dl = self.dlens[i]
-            denom_const = self.k1 * (1 - self.b + self.b * (dl / self.avgdl))
-            s = 0.0
-            for t in query_tokens:
-                f = tf.get(t)
-                if not f:
-                    continue
-                idf = self.idf.get(t, 0.0)
-                s += idf * (f * (self.k1 + 1)) / (f + denom_const)
-            scores[i] = s
-        return scores
-
-
-def tokenize(text: str) -> List[str]:
-    return re.findall(r"[A-Za-z0-9_/\-]+", text.lower())
-
-
-def rank_entities_bm25(bm25: SimpleBM25, query: str, topn: int) -> List[int]:
-    scores = bm25.get_scores(tokenize(query))
-    return [int(i) for i in np.argsort(-scores)[:topn]]
-
-
 def ndcg_at_10(ranked: List[int], truth: int) -> float:
     try:
         idx = ranked.index(truth)
@@ -147,6 +96,9 @@ def compute_metrics(runs: List[List[int]], truths: List[int]) -> Dict[str, float
     return {"MRR": rr / n, "Hits@1": hits1, "Hits@3": hits3, "Hits@10": hits10, "NDCG@10": nd / n}
 
 
+# -------------------------
+# IO helpers
+# -------------------------
 def read_tsv_gz(path: Path) -> List[List[str]]:
     rows = []
     with gzip.open(path, "rt", encoding="utf-8") as f:
@@ -236,69 +188,74 @@ def cache_put(cache_file: Path, key: str, value: str) -> None:
         f.write(json.dumps({"key": key, "value": value}, ensure_ascii=False) + "\n")
 
 
-def _batch_extract_entities(
-    llm: HFLocalRewriter,
-    batch_size: int,
-    c_ent: Path,
-    qids: List[str],
-    base_queries: List[str],
-):
-    missing_qids = []
-    prompts = []
-    for qid, q in zip(qids, base_queries):
-        if cache_get(c_ent, qid) is None:
-            prompts.append(ENTITY_EXTRACT_PROMPT.format(query=q))
-            missing_qids.append(qid)
-
-    if not prompts:
-        return
-
-    logger.info(f"Batch entity extraction: {len(prompts)} prompts (batch_size={batch_size})")
-    outs = llm.generate(prompts, stop=["\n"], batch_size=batch_size)
-
-    for qid, out in zip(missing_qids, outs):
-        out = (out or "").strip()
-        ent = out.split()[0] if out else "NONE"
-        cache_put(c_ent, qid, ent)
+# -------------------------
+# Embedding retrieval
+# -------------------------
+def rank_entities_cosine(Xnorm: np.ndarray, qvec: np.ndarray, topn: int) -> List[int]:
+    # qvec shape (d,)
+    sims = (qvec.reshape(1, -1) @ Xnorm.T).reshape(-1)
+    idx = np.argpartition(-sims, kth=min(topn, sims.shape[0]-1))[:topn]
+    idx = idx[np.argsort(-sims[idx])]
+    return [int(i) for i in idx]
 
 
-def _batch_rewrite_queries(
-    llm: HFLocalRewriter,
-    batch_size: int,
-    c_rw: Path,
-    rewrite_items: List[Tuple[str, str, str, str]],  # (qid, base_q, ent, nbrs)
-):
-    missing_qids = []
-    prompts = []
-
-    for (qid, base_q, ent, nbrs) in rewrite_items:
-        if cache_get(c_rw, qid) is not None:
-            continue
-        # If no KG neighbors, we keep base query deterministically
-        if (not ent) or ent == "NONE" or (not nbrs):
-            cache_put(c_rw, qid, base_q)
-            continue
-
-        prompts.append(REWRITE_WITH_NEIGHBORS_PROMPT.format(query=base_q, entity=ent, neighbors=nbrs))
-        missing_qids.append(qid)
-
-    if not prompts:
-        return
-
-    logger.info(f"Batch query rewrite: {len(prompts)} prompts (batch_size={batch_size})")
-    outs = llm.generate(prompts, stop=["\n"], batch_size=batch_size)
-
-    for qid, out in zip(missing_qids, outs):
-        out = (out or "").strip()
-        cache_put(c_rw, qid, out)
+def parse_neighbor_labels_to_ids(neighbors_str: str, ent_to_id: Dict[str, int], max_k: int) -> List[int]:
+    if not neighbors_str:
+        return []
+    labels = [x.strip() for x in neighbors_str.split(",") if x.strip()]
+    out = []
+    for lab in labels:
+        if lab in ent_to_id:
+            out.append(ent_to_id[lab])
+        if len(out) >= max_k:
+            break
+    return out
 
 
+def build_query_vector(
+    Xnorm: np.ndarray,
+    head_id: int,
+    grounded_id: str,
+    neighbors_str: str,
+    ent_to_id: Dict[str, int],
+    topk: int,
+) -> Tuple[np.ndarray, bool]:
+    """
+    Returns (qvec, used_kg).
+    Strategy (minimal + consistent with KGE space):
+      - If grounded_id valid: qvec = mean([grounded] + neighbor_ids)
+      - Else: qvec = head embedding (fallback)
+    """
+    used_kg = False
+
+    # default fallback
+    qvec = Xnorm[int(head_id)]
+
+    if grounded_id and grounded_id != "NONE":
+        try:
+            gid = int(grounded_id)
+            vecs = [Xnorm[gid]]
+            nbr_ids = parse_neighbor_labels_to_ids(neighbors_str, ent_to_id, topk)
+            for nid in nbr_ids:
+                vecs.append(Xnorm[nid])
+            qvec = np.mean(np.stack(vecs, axis=0), axis=0)
+            used_kg = True
+        except Exception:
+            # fallback to head
+            qvec = Xnorm[int(head_id)]
+            used_kg = False
+
+    return qvec.astype(np.float32), used_kg
+
+
+# -------------------------
+# Eval (dataset is a parameter)
+# -------------------------
 def eval_one_dataset(
     ds_key: str,
     ds_pretty: str,
     runs: dict,
     llm: HFLocalRewriter,
-    batch_size: int,
     summary_rows: list,
     per_query_rows: list,
     actions_rows: list,
@@ -312,10 +269,6 @@ def eval_one_dataset(
     id_to_ent, id_to_rel = load_mapping(tt_dir)
     ent_to_id = {v: k for k, v in id_to_ent.items()}
     triples = load_numeric_triples(tt_dir)
-    num_entities = len(id_to_ent)
-
-    docs = [f"Entity: {id_to_ent[i]}" for i in range(num_entities)]
-    bm25 = SimpleBM25([tokenize(d) for d in docs])
 
     rng = random.Random(RANDOM_SEED)
     idxs = list(range(len(triples)))
@@ -323,19 +276,25 @@ def eval_one_dataset(
     n_q = min(LEVEL4_NUM_QUERIES, len(triples))
     test_triples = [triples[i] for i in idxs[:n_q]]
 
-    qids, truths, base_queries = [], [], []
+    qids, heads, truths, base_queries = [], [], [], []
     for qi, (h, r, t) in enumerate(test_triples):
         qid = f"{ds_pretty}_{qi}"
         qids.append(qid)
+        heads.append(h)
         truths.append(t)
         base_queries.append(f"{id_to_ent[h]} {id_to_rel[r].replace('_', ' ')}")
 
-    # S0 baseline (Level 3 comparable)
-    runs_s0 = [rank_entities_bm25(bm25, q, LEVEL4_RETRIEVAL_TOPN) for q in base_queries]
-    mets = compute_metrics(runs_s0, truths)
+    # We will compute a baseline per model too (optional), but keep one S0:
+    # S0 = embedding retrieval using head embedding only (no LLM, no neighbors)
+    # Use RotatE embedding space for S0 so it’s fixed.
+    E0 = np.load(runs[ds_key]["rotate"] / "entity_embeddings.npy")
+    X0 = normalize_rows(E0)
+
+    runs_s0 = [rank_entities_cosine(X0, X0[int(h)], LEVEL4_RETRIEVAL_TOPN) for h in heads]
+    mets0 = compute_metrics(runs_s0, truths)
     summary_rows.append([
-        ds_pretty, "S0_BM25", "none", n_q,
-        mets["MRR"], mets["Hits@1"], mets["Hits@3"], mets["Hits@10"], mets["NDCG@10"],
+        ds_pretty, "S0_HEAD_EMB", "none", n_q,
+        mets0["MRR"], mets0["Hits@1"], mets0["Hits@3"], mets0["Hits@10"], mets0["NDCG@10"],
     ])
 
     # Agent variants per KGE model
@@ -351,8 +310,7 @@ def eval_one_dataset(
             Xnorm=Xnorm,
             topk=LEVEL4_EXPANSION_TOPK,
         )
-        # We will use deterministic tools only (grounding + neighbors)
-        _, ground_entity, get_neighbors, _ = build_tools(ctx)
+        extract_entity_id, ground_entity, get_neighbors, rewrite_query = build_tools(ctx)
 
         # caches
         c_ent = CACHE_DIR / f"{ds_pretty}_{pretty}_entity.jsonl"
@@ -360,43 +318,56 @@ def eval_one_dataset(
         c_nbr = CACHE_DIR / f"{ds_pretty}_{pretty}_nbr.jsonl"
         c_rw  = CACHE_DIR / f"{ds_pretty}_{pretty}_rewrite.jsonl"
 
-        # 1) Batch entity extraction (LLM) for missing items
-        _batch_extract_entities(llm, batch_size, c_ent, qids, base_queries)
+        ranks = []
 
-        # 2) Ground + neighbors (deterministic) and prep rewrite items
-        rewrite_items = []
-        for qid, base_q in zip(qids, base_queries):
-            ent = cache_get(c_ent, qid) or "NONE"
+        for qid, head_id, base_q, truth in zip(qids, heads, base_queries, truths):
+            # 1) entity extraction (LLM)
+            ent = cache_get(c_ent, qid)
+            if ent is None:
+                ent = extract_entity_id.invoke({"query": base_q}).strip()
+                cache_put(c_ent, qid, ent)
 
+            # 2) grounding (deterministic)
             gid = cache_get(c_gid, qid)
             if gid is None:
                 gid = ground_entity.invoke({"entity_token": ent}).strip()
                 cache_put(c_gid, qid, gid)
 
-            used_kg = (gid != "NONE")
-
+            # 3) neighbors (deterministic)
             nbrs = cache_get(c_nbr, qid)
             if nbrs is None:
-                nbrs = get_neighbors.invoke({"entity_id": gid}).strip() if used_kg else ""
+                if gid != "NONE":
+                    nbrs = get_neighbors.invoke({"entity_id": gid}).strip()
+                else:
+                    nbrs = ""
                 cache_put(c_nbr, qid, nbrs)
 
-            rewrite_items.append((qid, base_q, ent, nbrs))
+            # 4) rewrite (LLM) — kept for audit trail (doesn't drive embedding ranking directly)
+            rw = cache_get(c_rw, qid)
+            if rw is None:
+                if gid != "NONE" and nbrs:
+                    rw = rewrite_query.invoke({"query": base_q, "entity_token": ent, "neighbors": nbrs}).strip()
+                else:
+                    rw = base_q
+                cache_put(c_rw, qid, rw)
 
-        # 3) Batch rewrite for missing items
-        _batch_rewrite_queries(llm, batch_size, c_rw, rewrite_items)
+            # Embedding retrieval query vector (KGE space)
+            qvec, used_kg = build_query_vector(
+                Xnorm=Xnorm,
+                head_id=int(head_id),
+                grounded_id=gid,
+                neighbors_str=nbrs,
+                ent_to_id=ent_to_id,
+                topk=LEVEL4_EXPANSION_TOPK,
+            )
 
-        # 4) Rank and score
-        ranks = []
-        for (qid, base_q, ent, nbrs), truth in zip(rewrite_items, truths):
-            rw = cache_get(c_rw, qid) or base_q
-            ranked = rank_entities_bm25(bm25, rw, LEVEL4_RETRIEVAL_TOPN)
+            ranked = rank_entities_cosine(Xnorm, qvec, LEVEL4_RETRIEVAL_TOPN)
             ranks.append(ranked)
 
-            gid = cache_get(c_gid, qid) or "NONE"
-            used_kg = (gid != "NONE")
-
+            # actions log
             actions_rows.append([ds_pretty, qid, pretty, base_q, ent, gid, used_kg, nbrs, rw])
 
+            # per-query metrics
             try:
                 pos = ranked.index(truth) + 1
                 rr = 1.0 / pos
@@ -405,7 +376,7 @@ def eval_one_dataset(
                 rr = 0.0
 
             per_query_rows.append([
-                ds_pretty, qid, "S4_AGENT_KGE_LLM", pretty,
+                ds_pretty, qid, "S4_AGENT_KGE_EMB", pretty,
                 base_q, rw, truth, pos, rr,
                 int(pos != "" and int(pos) <= 1),
                 int(pos != "" and int(pos) <= 3),
@@ -415,7 +386,7 @@ def eval_one_dataset(
 
         mets = compute_metrics(ranks, truths)
         summary_rows.append([
-            ds_pretty, "S4_AGENT_KGE_LLM", pretty, n_q,
+            ds_pretty, "S4_AGENT_KGE_EMB", pretty, n_q,
             mets["MRR"], mets["Hits@1"], mets["Hits@3"], mets["Hits@10"], mets["NDCG@10"],
         ])
 
@@ -426,9 +397,9 @@ def main():
     logger.info("===== Level 4 Agent Evaluation START =====")
     logger.info(f"Run: {RUN_TS}")
     logger.info(f"Dataset arg: {args.dataset}")
-    logger.info(f"Batch size : {args.batch_size}")
     logger.info(f"Output dir: {OUT_DIR}")
     logger.info(f"Cache dir : {CACHE_DIR}")
+    logger.info(f"HF model  : {LEVEL4_MODEL_NAME}")
 
     llm = HFLocalRewriter(
         model_name=LEVEL4_MODEL_NAME,
@@ -448,24 +419,19 @@ def main():
     logger.info(f"Datasets to run: {datasets_to_run}")
 
     for ds_key, ds_pretty in datasets_to_run:
-        eval_one_dataset(
-            ds_key=ds_key,
-            ds_pretty=ds_pretty,
-            runs=runs,
-            llm=llm,
-            batch_size=args.batch_size,
-            summary_rows=summary_rows,
-            per_query_rows=per_query_rows,
-            actions_rows=actions_rows,
-        )
+        eval_one_dataset(ds_key, ds_pretty, runs, llm, summary_rows, per_query_rows, actions_rows)
 
+    # outputs
     summary_df = pd.DataFrame(
         summary_rows,
         columns=["Dataset", "System", "KGE_Model", "NumQueries", "MRR", "Hits@1", "Hits@3", "Hits@10", "NDCG@10"]
     )
     perq_df = pd.DataFrame(
         per_query_rows,
-        columns=["Dataset","QID","System","KGE_Model","BaseQuery","FinalQuery","Truth_Tail_ID","Rank","RR","Hit@1","Hit@3","Hit@10","NDCG@10"]
+        columns=[
+            "Dataset","QID","System","KGE_Model","BaseQuery","FinalQuery","Truth_Tail_ID",
+            "Rank","RR","Hit@1","Hit@3","Hit@10","NDCG@10"
+        ]
     )
     actions_df = pd.DataFrame(
         actions_rows,
